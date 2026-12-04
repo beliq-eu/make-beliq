@@ -66,7 +66,7 @@ node scripts/deploy.mjs apply <plan-id>   # pushes that plan, then reads every s
 node scripts/deploy.mjs publish <module>  # publishes a module; final
 ```
 
-A section whose read-back differs is read again after waits of up to a minute in all, and so is the whole app after the deploy, because Make can answer a read right after a push with the copy from before it. A deploy reaches every organisation that installed the app at once. An apply creates a new module unpublished, so it can be run in a scenario of the app's owner first. Publishing is a separate step because it is final: Make never deletes a published module or changes its name.
+A section whose read-back differs is read again after waits of up to a minute in all, and so is the whole app after the deploy, because Make can answer a read right after a push with the copy from before it. A read in those steps that fails, or that Make answers with 429, 500, 502, 503 or 504, waits and reads again the same way. Any other error status stops the deploy, and so does an error on a push. A deploy reaches every organisation that installed the app at once. An apply creates a new module unpublished, so it can be run in a scenario of the app's owner first. Publishing is a separate step because it is final: Make never deletes a published module or changes its name.
 
 ## License
 

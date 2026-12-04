@@ -262,6 +262,123 @@ test('a new module section that Make does not show yet is read again', async () 
   assert.equal(make.sections.get(api), m.sections.api.text)
 })
 
+// Make answers the reads named by `hits` with `status` while `times` lasts, but only after a write,
+// so the plan before the push reads normally.
+function busyAfterPush(hits, status, times = Infinity) {
+  return async (method, path, opts) => {
+    const pushed = make.requests.some((r) => r.method !== 'GET')
+    if (method === 'GET' && pushed && hits(path) && times-- > 0) return { status, text: '{"message":"busy"}' }
+    return request(method, path, opts)
+  }
+}
+
+test('a read-back that Make answers with a 503 is read again', async () => {
+  seedFromRepo()
+  const groups = `${appPath}/groups`
+  make.sections.set(groups, '[]')
+  const p = await plan(request, app)
+  const waits = []
+  const log = []
+  await apply(busyAfterPush((path) => path === groups, 503, 1), app, 'c0ffee', planId('c0ffee', p.actions), (line) => log.push(line), async (ms) => waits.push(ms))
+  assert.deepEqual(waits, [2_000])
+  assert.ok(log.some((line) => line.startsWith('wait  groups: GET') && line.includes('answered 503')))
+  assert.ok(log.includes('done  icon'))
+})
+
+test('the check after the deploy reads again after a 429', async () => {
+  seedFromRepo()
+  make.sections.set(`${appPath}/groups`, '[]')
+  const p = await plan(request, app)
+  // The app itself is read only by the check's plan once the push has started.
+  const waits = []
+  await apply(busyAfterPush((path) => path === appPath, 429, 1), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms))
+  assert.deepEqual(waits, [2_000])
+})
+
+test('a read-back that stays 503 stops the deploy with that answer after the waits', async () => {
+  seedFromRepo()
+  const groups = `${appPath}/groups`
+  make.sections.set(groups, '[]')
+  const p = await plan(request, app)
+  const waits = []
+  await assert.rejects(
+    apply(busyAfterPush((path) => path === groups, 503), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms)),
+    /GET \/sdk\/apps\/.+\/groups answered 503 busy/,
+  )
+  assert.deepEqual(waits, [2_000, 4_000, 8_000, 16_000, 30_000])
+})
+
+test('a read-back that Make answers with a 403 stops the deploy at once', async () => {
+  seedFromRepo()
+  const groups = `${appPath}/groups`
+  make.sections.set(groups, '[]')
+  const p = await plan(request, app)
+  const waits = []
+  await assert.rejects(
+    apply(busyAfterPush((path) => path === groups, 403), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms)),
+    /groups answered 403/,
+  )
+  assert.deepEqual(waits, [])
+})
+
+// Nothing is pushed yet, so stopping is safe; a guard against the waits reaching the first plan.
+test('a 503 on a read of the plan stops the apply before anything is written', async () => {
+  seedFromRepo()
+  make.sections.set(`${appPath}/groups`, '[]')
+  const p = await plan(request, app)
+  make.requests.length = 0
+  const busy = async (method, path, opts) => (method === 'GET' && path === `${appPath}/base` ? { status: 503, text: '{}' } : request(method, path, opts))
+  await assert.rejects(apply(busy, app, 'c0ffee', planId('c0ffee', p.actions), () => {}, noWait), /base answered 503/)
+  assert.equal(writes().length, 0)
+})
+
+test('a read-back whose request fails, as on a timeout, is read again', async () => {
+  seedFromRepo()
+  const groups = `${appPath}/groups`
+  make.sections.set(groups, '[]')
+  const p = await plan(request, app)
+  let failures = 1
+  const dropping = async (method, path, opts) => {
+    const pushed = make.requests.some((r) => r.method === 'PUT' && r.path === groups)
+    if (method === 'GET' && path === groups && pushed && failures-- > 0) throw new Error('The operation was aborted due to timeout')
+    return request(method, path, opts)
+  }
+  const waits = []
+  await apply(dropping, app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms))
+  assert.deepEqual(waits, [2_000])
+})
+
+test('a 501 is not read again', async () => {
+  seedFromRepo()
+  const groups = `${appPath}/groups`
+  make.sections.set(groups, '[]')
+  const p = await plan(request, app)
+  const waits = []
+  await assert.rejects(
+    apply(busyAfterPush((path) => path === groups, 501), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms)),
+    /groups answered 501/,
+  )
+  assert.deepEqual(waits, [])
+})
+
+test('a created module that its own path does not show yet is read again by the check', async () => {
+  seedFromRepo()
+  const m = app.modules.at(-1)
+  dropModule(m.name)
+  const p = await plan(request, app)
+  const modulePath = `${appPath}/modules/${m.name}`
+  // The module list names it at once; its own path answers 404 the first time the check reads it.
+  let missing = 1
+  const lagging = async (method, path, opts) => {
+    const created = make.requests.some((r) => r.method === 'POST' && r.path === `${appPath}/modules`)
+    if (method === 'GET' && path === modulePath && created && missing-- > 0) return { status: 404, text: '{"message":"not found"}' }
+    return request(method, path, opts)
+  }
+  const waits = []
+  await apply(lagging, app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms))
+  assert.deepEqual(waits, [2_000])
+})
+
 // --- the checkout guard ---
 
 const work = mkdtempSync(join(tmpdir(), 'make-beliq-deploy-test-'))

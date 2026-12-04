@@ -86,10 +86,21 @@ function makeError(res) {
   return `${res.status}${detail ? ` ${detail}` : ''}`
 }
 
+// Answers that may pass on their own. A read-back, or the check after the deploy, that meets one
+// waits and reads again; the plan before the first push and every push still stop on one.
+class PassingError extends Error {}
+const PASSING_STATUSES = [429, 500, 502, 503, 504]
+
 async function get(request, path) {
-  const res = await request('GET', path)
-  if (res.status !== 200 && res.status !== 404) throw new Error(`GET ${path} answered ${makeError(res)}`)
-  return res
+  let res
+  try {
+    res = await request('GET', path)
+  } catch (err) {
+    throw new PassingError(`GET ${path} failed: ${err.message}`, { cause: err })
+  }
+  if (res.status === 200 || res.status === 404) return res
+  const message = `GET ${path} answered ${makeError(res)}`
+  throw PASSING_STATUSES.includes(res.status) ? new PassingError(message) : new Error(message)
 }
 
 const json = (value) => ({ body: JSON.stringify(value), contentType: 'application/json' })
@@ -150,7 +161,10 @@ export async function plan(request, app) {
       }
       continue
     }
-    const liveModule = JSON.parse((await get(request, modulePath)).text).appModule
+    const moduleRes = await get(request, modulePath)
+    // Right after an apply creates a module, Make can list it and still answer its own path with 404.
+    if (moduleRes.status !== 200) throw new PassingError(`GET ${modulePath} answered 404, though the module list names it`)
+    const liveModule = JSON.parse(moduleRes.text).appModule
     if (liveModule.typeId !== typeId) {
       throw new Error(`${m.name}: module.json says typeId ${typeId}, Make has ${liveModule.typeId}; Make does not change a module's type`)
     }
@@ -201,10 +215,17 @@ export async function apply(request, app, commit, id, log = console.log, wait = 
 
 async function untilMatch(matches, label, log, wait) {
   for (let attempt = 0; ; attempt++) {
-    if (await matches()) return true
-    if (attempt === READBACK_WAITS_MS.length) return false
+    const last = attempt === READBACK_WAITS_MS.length
+    let why = "Make's copy is not the pushed one yet"
+    try {
+      if (await matches()) return true
+    } catch (err) {
+      if (!(err instanceof PassingError) || last) throw err
+      why = err.message
+    }
+    if (last) return false
     const ms = READBACK_WAITS_MS[attempt]
-    log(`wait  ${label}: Make's copy is not the pushed one yet, reading it again in ${ms / 1000} s`)
+    log(`wait  ${label}: ${why}, reading it again in ${ms / 1000} s`)
     await wait(ms)
   }
 }
