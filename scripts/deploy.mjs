@@ -41,8 +41,9 @@ const REQUEST_TIMEOUT_MS = 60_000
 const PLAN_ID_HEX = 16
 // On 2026-11-07 Make answered the read right after a PUT of groups with the copy from before
 // it, and held the pushed copy when read a minute later. So a read-back that differs, and the
-// check of the whole app after the deploy, read again after waits of up to a minute in all.
-const READBACK_WAITS_MS = [2_000, 4_000, 8_000, 16_000, 30_000]
+// check of the whole app after the deploy, read again after waits of up to a minute in all. A
+// push that may be sent again waits the same way.
+const WAITS_MS = [2_000, 4_000, 8_000, 16_000, 30_000]
 
 const appPath = `/sdk/apps/${APP}/${VERSION}`
 const connectionPath = `/sdk/apps/connections/${CONNECTION}`
@@ -86,10 +87,14 @@ function makeError(res) {
   return `${res.status}${detail ? ` ${detail}` : ''}`
 }
 
-// Answers that may pass on their own. A read-back, or the check after the deploy, that meets one
-// waits and reads again; the plan before the first push and every push still stop on one.
+// Answers that may pass on their own. A read-back, the check after the deploy, or a push that is
+// safe to repeat waits and tries again on one; the plan before the first push still stops on one.
 class PassingError extends Error {}
-const PASSING_STATUSES = [429, 500, 502, 503, 504]
+const RATE_LIMITED = 429
+const PASSING_STATUSES = [RATE_LIMITED, 500, 502, 503, 504]
+// Make may have applied a push it answered with a 5xx or not at all. Sending these again leaves
+// the same app; a second POST could create a second module.
+const REPEATABLE_METHODS = ['PUT', 'PATCH']
 
 async function get(request, path) {
   let res
@@ -101,6 +106,22 @@ async function get(request, path) {
   if (res.status === 200 || res.status === 404) return res
   const message = `GET ${path} answered ${makeError(res)}`
   throw PASSING_STATUSES.includes(res.status) ? new PassingError(message) : new Error(message)
+}
+
+async function push(request, a, log, wait) {
+  const repeatable = REPEATABLE_METHODS.includes(a.method)
+  const send = async () => {
+    let res
+    try {
+      res = await request(a.method, a.path, { body: a.body, contentType: a.contentType })
+    } catch (err) {
+      throw new (repeatable ? PassingError : Error)(`${a.label}: ${a.method} ${a.path} failed: ${err.message}`, { cause: err })
+    }
+    if (res.status >= 200 && res.status <= 299) return true
+    const passing = res.status === RATE_LIMITED || (repeatable && PASSING_STATUSES.includes(res.status))
+    throw new (passing ? PassingError : Error)(`${a.label}: ${a.method} ${a.path} answered ${makeError(res)}`)
+  }
+  await untilMatch(send, 'push', log, wait, 'sending')
 }
 
 const json = (value) => ({ body: JSON.stringify(value), contentType: 'application/json' })
@@ -192,8 +213,7 @@ export async function apply(request, app, commit, id, log = console.log, wait = 
   const current = planId(commit, actions)
   if (current !== id) throw new Error(`the plan is now ${current}, not ${id}; run plan again and read it first`)
   for (const a of actions) {
-    const res = await request(a.method, a.path, { body: a.body, contentType: a.contentType })
-    if (res.status < 200 || res.status > 299) throw new Error(`${a.label}: ${a.method} ${a.path} answered ${makeError(res)}`)
+    await push(request, a, log, wait)
     const readBack = async () => {
       const back = await get(request, a.path)
       return back.status === 200 && sameJson(back.text, a.expected)
@@ -213,9 +233,9 @@ export async function apply(request, app, commit, id, log = console.log, wait = 
   }
 }
 
-async function untilMatch(matches, label, log, wait) {
+async function untilMatch(matches, label, log, wait, retrying = 'reading') {
   for (let attempt = 0; ; attempt++) {
-    const last = attempt === READBACK_WAITS_MS.length
+    const last = attempt === WAITS_MS.length
     let why = "Make's copy is not the pushed one yet"
     try {
       if (await matches()) return true
@@ -224,8 +244,8 @@ async function untilMatch(matches, label, log, wait) {
       why = err.message
     }
     if (last) return false
-    const ms = READBACK_WAITS_MS[attempt]
-    log(`wait  ${label}: ${why}, reading it again in ${ms / 1000} s`)
+    const ms = WAITS_MS[attempt]
+    log(`wait  ${label}: ${why}, ${retrying} it again in ${ms / 1000} s`)
     await wait(ms)
   }
 }

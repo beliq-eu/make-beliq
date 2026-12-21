@@ -379,6 +379,102 @@ test('a created module that its own path does not show yet is read again by the 
   assert.deepEqual(waits, [2_000])
 })
 
+// Answers the first `times` pushes that `hits` matches itself. With `applied`, Make applies the
+// push first, as it may have when it answers with a 5xx.
+function busyPush(hits, answer, { times = 1, applied = false } = {}) {
+  return async (method, path, opts) => {
+    if (method === 'GET' || !hits(method, path) || times-- <= 0) return request(method, path, opts)
+    if (applied) await request(method, path, opts)
+    if (answer instanceof Error) throw answer
+    return { status: answer, text: '{"message":"busy"}' }
+  }
+}
+const timeout = () => new Error('The operation was aborted due to timeout')
+
+for (const [name, answer] of [['a 429', 429], ['a 500', 500], ['a 502', 502], ['a 503', 503], ['a 504', 504], ['no answer', timeout()]]) {
+  test(`a section push that gets ${name} is sent again`, async () => {
+    seedFromRepo()
+    const groups = `${appPath}/groups`
+    make.sections.set(groups, '[]')
+    const p = await plan(request, app)
+    const waits = []
+    const log = []
+    await apply(busyPush((_, path) => path === groups, answer), app, 'c0ffee', planId('c0ffee', p.actions), (line) => log.push(line), async (ms) => waits.push(ms))
+    assert.deepEqual(waits, [2_000])
+    assert.ok(log.some((line) => line.startsWith('wait  push: groups: PUT ') && line.endsWith('sending it again in 2 s')))
+    assert.equal(make.sections.get(groups), app.groups.text)
+  })
+}
+
+test('a PATCH that gets a 503 is sent again', async () => {
+  seedFromRepo()
+  make.app.label = 'old'
+  const p = await plan(request, app)
+  const waits = []
+  await apply(busyPush((method, path) => method === 'PATCH' && path === appPath, 503), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms))
+  assert.deepEqual(waits, [2_000])
+  assert.equal(make.app.label, app.app.json.label)
+})
+
+test('a push that stays 503 stops the deploy with that answer after the waits', async () => {
+  seedFromRepo()
+  const groups = `${appPath}/groups`
+  make.sections.set(groups, '[]')
+  const p = await plan(request, app)
+  const waits = []
+  await assert.rejects(
+    apply(busyPush((_, path) => path === groups, 503, { times: Infinity }), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms)),
+    /groups: PUT .+ answered 503 busy/,
+  )
+  assert.deepEqual(waits, [2_000, 4_000, 8_000, 16_000, 30_000])
+  assert.ok(!writes().some((r) => r.path === `${appPath}/icon`), 'nothing after the failed push is sent')
+})
+
+test('a push that Make refuses with a 400 is not sent again', async () => {
+  seedFromRepo()
+  const groups = `${appPath}/groups`
+  make.sections.set(groups, '[]')
+  const p = await plan(request, app)
+  const waits = []
+  await assert.rejects(
+    apply(busyPush((_, path) => path === groups, 400), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms)),
+    /groups: PUT .+ answered 400 busy/,
+  )
+  assert.deepEqual(waits, [])
+})
+
+const isCreate = (method, path) => method === 'POST' && path === `${appPath}/modules`
+const creates = () => make.requests.filter((r) => isCreate(r.method, r.path)).length
+
+test('a module create that gets a 429 is sent again', async () => {
+  seedFromRepo()
+  dropModule(app.modules.at(-1).name)
+  const p = await plan(request, app)
+  const waits = []
+  await apply(busyPush(isCreate, 429), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms))
+  assert.deepEqual(waits, [2_000])
+  assert.equal(creates(), 1)
+})
+
+for (const [name, answer, message] of [['a 503', 503, /create module .+ answered 503/], ['no answer', timeout(), /create module .+ failed: .+timeout/]]) {
+  test(`a module create that gets ${name} is not sent again, and a new plan finishes it`, async () => {
+    seedFromRepo()
+    const m = app.modules.at(-1)
+    dropModule(m.name)
+    const p = await plan(request, app)
+    const waits = []
+    await assert.rejects(
+      apply(busyPush(isCreate, answer, { applied: true }), app, 'c0ffee', planId('c0ffee', p.actions), () => {}, async (ms) => waits.push(ms)),
+      message,
+    )
+    assert.deepEqual(waits, [])
+    const again = await plan(request, app)
+    await apply(request, app, 'c0ffee', planId('c0ffee', again.actions), () => {}, noWait)
+    assert.equal(creates(), 1)
+    assert.equal(make.sections.get(`${appPath}/modules/${m.name}/api`), m.sections.api.text)
+  })
+}
+
 // --- the checkout guard ---
 
 const work = mkdtempSync(join(tmpdir(), 'make-beliq-deploy-test-'))
