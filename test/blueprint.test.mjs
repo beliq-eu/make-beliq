@@ -14,7 +14,10 @@ const manifest = await readManifest()
 const modules = Object.fromEntries(app.modules.map((m) => [m.name, m.sections]))
 const blueprint = JSON.parse(readFileSync(join(ROOT, 'blueprints', 'validate-and-parse.json'), 'utf8'))
 const APP_PREFIX = `app#${APP}:`
-const FETCH = 'http:ActionGetFile'
+// The HTTP app's version 4 "Download a file". Version 3, `http:ActionGetFile`, is the one Make
+// shows as "HTTP (legacy)".
+const FETCH = 'http:DownloadFile'
+const FETCH_VERSION = 4
 // Make's own export holds no number this large that is a setting; module ids and coordinates
 // stay far below it.
 const ID_FLOOR = 10_000
@@ -32,6 +35,13 @@ function rawUrl(fixture) {
 
 test('the blueprint holds only app modules and file downloads', () => {
   assert.deepEqual(blueprint.flow.filter((m) => !m.module.startsWith(APP_PREFIX) && m.module !== FETCH).map((m) => m.module), [])
+})
+
+test('every download is the current HTTP module, with no authentication', () => {
+  for (const m of fetches) {
+    assert.equal(m.version, FETCH_VERSION, `module ${m.id}`)
+    assert.deepEqual(m.parameters, { authenticationType: 'noAuth' }, `module ${m.id}`)
+  }
 })
 
 test('the blueprint uses every module of the app, at the app version the deploy pushes', () => {
