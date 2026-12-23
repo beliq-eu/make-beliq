@@ -1,0 +1,14 @@
+name: Tag version
+
+on:
+  push:
+    tags: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  tag-version:
+    uses: beliq-eu/.github/.github/workflows/tag-version.yml@dbabea3947d702aeb47668e9351defa33ae730bb # main
+    with:
+      manifests: app/base.json
